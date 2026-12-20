@@ -17,7 +17,7 @@ object OddHub {
 
     @Volatile var src: SectorSource? = null            // 실제 디스크(Bot) 또는 ISO 파일
     @Volatile var root: IsoEntry? = null
-    @Volatile var charset: Charset = Charsets.ISO_8859_1
+    @Volatile var dfs: DiscFs = IsoDirFs(Charsets.ISO_8859_1)
     @Volatile var label: String = ""
     @Volatile var gen: Int = 0                         // 디스크가 바뀔 때마다 증가 (옛 문서 ID 무효화)
 
@@ -30,10 +30,10 @@ object OddHub {
         ctx.contentResolver.notifyChange(DocumentsContract.buildRootsUri(DiscProvider.AUTHORITY), null)
     }
 
-    fun publish(ctx: Context, b: SectorSource, r: IsoEntry, cs: Charset, lbl: String) {
+    fun publish(ctx: Context, b: SectorSource, r: IsoEntry, fs: DiscFs, lbl: String) {
         cache.evictAll()
         gen++
-        src = b; root = r; charset = cs; label = lbl
+        src = b; root = r; dfs = fs; label = lbl
         notifyRoots(ctx)
     }
 

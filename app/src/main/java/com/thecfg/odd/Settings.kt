@@ -6,6 +6,12 @@ import android.content.Context
 class Settings(ctx: Context) {
     private val p = ctx.getSharedPreferences("odd", Context.MODE_PRIVATE)
 
+    /** 모든 설정을 기본값으로 되돌린다 */
+    fun reset() { p.edit().clear().apply() }
+
+    var askedNotif: Boolean   // 알림 권한을 이미 물어봤는지
+        get() = p.getBoolean("askedNotif", false)
+        set(v) { p.edit().putBoolean("askedNotif", v).apply() }
     var outTree: String
         get() = p.getString("outTree", "") ?: ""
         set(v) { p.edit().putString("outTree", v).apply() }

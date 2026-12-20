@@ -65,7 +65,7 @@ class ImageEngine(
     private val io = Executors.newSingleThreadExecutor()
     @Volatile private var cancel = false
     private var source: FileSource? = null
-    private var charset: Charset = Charsets.ISO_8859_1
+    private var dfs: DiscFs = IsoDirFs(Charsets.ISO_8859_1)
     private val stack = ArrayList<IsoEntry>()
     private var lastProg = 0L
 
@@ -92,14 +92,14 @@ class ImageEngine(
                 val root = info.root
                 if (root == null) {
                     src.close()
-                    AppLog.w("ISO 파일 열기 실패: $name — ISO9660 형식이 아님")
-                    _ui.value = UiState(msg = "ISO9660/Joliet 형식이 아니라서 열 수 없어요")
+                    AppLog.w("ISO 파일 열기 실패: $name — ISO9660/UDF 형식이 아님")
+                    _ui.value = UiState(msg = "ISO9660/Joliet/UDF 형식이 아니라서 열 수 없어요")
                     return@execute
                 }
                 source = src
-                charset = info.charset
+                dfs = info.dfs
                 stack.clear(); stack.add(root)
-                OddHub.publish(ctx, src, root, info.charset, info.label.ifBlank { name.removeSuffix(".iso") })
+                OddHub.publish(ctx, src, root, info.dfs, info.label.ifBlank { name.removeSuffix(".iso") })
                 AppLog.i("ISO 파일 열기: $name · ${info.fs}")
                 _ui.value = UiState(
                     connected = true, state = "ready", kind = "data", vendor = "ISO 파일", media = name,
@@ -138,7 +138,7 @@ class ImageEngine(
 
     private fun showDir(src: FileSource) {
         val e = stack.last()
-        val list = try { Iso.list(src, e.extent, e.size, charset) } catch (ex: Exception) { emptyList() }
+        val list = try { Iso.list(src, e.extent, e.size, dfs) } catch (ex: Exception) { emptyList() }
         post { it.copy(entries = list, path = stack.drop(1).map { s -> s.name }) }
     }
 
@@ -197,7 +197,7 @@ class ImageEngine(
             val base = listOf(safeName(e.name))
             val nodes = ArrayList<IsoNode>()
             nodes += IsoNode(base, e.extent, e.size, e.isDir)
-            if (e.isDir) nodes += Iso.walk(src, e.extent, e.size, charset, base)
+            if (e.isDir) nodes += Iso.walk(src, e.extent, e.size, dfs, base)
             nodes
         }
     }
@@ -205,7 +205,7 @@ class ImageEngine(
     override fun copyAll() {
         runJob("전체 파일 복사") { src ->
             val r = stack.firstOrNull()
-            if (r == null) emptyList() else Iso.walk(src, r.extent, r.size, charset, emptyList())
+            if (r == null) emptyList() else Iso.walk(src, r.extent, r.size, dfs, emptyList())
         }
     }
 }

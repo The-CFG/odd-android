@@ -19,6 +19,7 @@ class UiNav {
     var showSettings by mutableStateOf(false)
     var showHelp by mutableStateOf(false)
     var showLog by mutableStateOf(false)
+    var showReset by mutableStateOf(false)
     var showInfo by mutableStateOf(false)
     var showMeta by mutableStateOf(false)
     var jump by mutableStateOf<String?>(null)            // 곡 번호 입력창 (null 이면 닫힘)

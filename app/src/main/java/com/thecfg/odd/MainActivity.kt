@@ -1,6 +1,8 @@
 package com.thecfg.odd
 
+import android.Manifest
 import android.app.PendingIntent
+import android.content.pm.PackageManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -19,6 +21,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -34,22 +38,15 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 
-private const val ACTION_PERM = "com.thecfg.odd.USB_PERMISSION"
-
-private fun Intent.usbDevice(): UsbDevice? =
-    if (Build.VERSION.SDK_INT >= 33) getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-    else @Suppress("DEPRECATION") getParcelableExtra(UsbManager.EXTRA_DEVICE)
-
 class MainActivity : ComponentActivity() {
-    private lateinit var usb: UsbManager
+    private lateinit var core: OddCore
     private lateinit var cfg: Settings
     private lateinit var engine: OddEngine
     private lateinit var image: ImageEngine
-    private var conn: UsbDeviceConnection? = null
-    private var current: UsbDevice? = null
     private val nav = UiNav()
-    private var status by mutableStateOf("")
     private var outTree by mutableStateOf("")
+
+    private val notifPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     private val picker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
@@ -73,41 +70,24 @@ class MainActivity : ComponentActivity() {
         i.data?.let { image.openUri(it) }
     }
 
-    private val receiver = object : BroadcastReceiver() {
-        override fun onReceive(c: Context, i: Intent) {
-            when (i.action) {
-                ACTION_PERM -> {
-                    val d = i.usbDevice()
-                    if (i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) && d != null) open(d)
-                    else report("USB 권한이 거부됐어요", true)
-                }
-                UsbManager.ACTION_USB_DEVICE_ATTACHED -> scan()
-                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                    val d = i.usbDevice()
-                    if (d != null && d.deviceName == current?.deviceName) detach()
-                }
-            }
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        usb = getSystemService(Context.USB_SERVICE) as UsbManager
-        cfg = Settings(this)
         AppLog.init(applicationContext)
         AppLog.i("앱 시작")
-        engine = OddEngine(applicationContext, cfg)
-        image = ImageEngine(applicationContext, cfg, engine)
+        core = OddCore.get(this)
+        cfg = core.cfg
+        engine = core.engine
+        image = core.image
+        core.activityAlive = true
         outTree = cfg.outTree
-        status = "ODD를 USB로 연결해 주세요"
-        val f = IntentFilter().apply {
-            addAction(ACTION_PERM)
-            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
-            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        // 알림(재생·작업 상태 표시) 권한은 처음 한 번만 묻는다
+        if (Build.VERSION.SDK_INT >= 33 && !cfg.askedNotif &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            cfg.askedNotif = true
+            notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-        ContextCompat.registerReceiver(this, receiver, f, ContextCompat.RECEIVER_NOT_EXPORTED)
-        setContent { OddApp(engine, image, cfg, status, outTree, nav, { picker.launch(null) }, { scan() }, { openIsoPicker() }) }
-        scan()
+        setContent { OddApp(engine, image, cfg, core.status, outTree, nav, { picker.launch(null) }, { core.scan() }, { openIsoPicker() }, { outTree = cfg.outTree }) }
+        core.scan()
         handleViewIntent(intent)
     }
 
@@ -118,59 +98,20 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        scan()
+        core.scan()
         handleViewIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
-        if (current == null) scan()
+        core.scan()
     }
 
     override fun onDestroy() {
-        unregisterReceiver(receiver)
-        detach()
-        image.release()
-        engine.release()
+        core.activityAlive = false
+        // 앱을 닫는 경우: 재생·작업 중이면 서비스가 끝날 때 정리하고, 일시정지·대기 중이면 지금 바로 정리한다
+        if (isFinishing && !core.isRunning()) OddCore.shutdown()
         super.onDestroy()
-    }
-
-    /** 상태 문구를 바꾸고, 바뀐 경우에만 로그에 남긴다 (onResume 반복 스캔 방지) */
-    private fun report(msg: String, warn: Boolean = false) {
-        if (msg == status) return
-        status = msg
-        if (warn) AppLog.w(msg) else AppLog.i(msg)
-    }
-
-    private fun scan() {
-        if (current != null) return
-        val dev = usb.deviceList.values.firstOrNull { findMsc(it) != null }
-        if (dev == null) { report("ODD가 감지되지 않았어요. 허브를 쓰면 허브와 ODD 전원도 확인하세요.", true); return }
-        if (usb.hasPermission(dev)) open(dev)
-        else {
-            report("USB 권한 팝업에서 '허용'을 눌러 주세요", false)
-            val pi = PendingIntent.getBroadcast(this, 0, Intent(ACTION_PERM).setPackage(packageName), PendingIntent.FLAG_MUTABLE)
-            usb.requestPermission(dev, pi)
-        }
-    }
-
-    private fun open(dev: UsbDevice) {
-        if (current != null) return
-        val m = findMsc(dev) ?: return
-        val c = usb.openDevice(dev) ?: run { report("USB 장치를 열지 못했어요", true); return }
-        if (!c.claimInterface(m.intf, true)) { c.close(); report("USB 인터페이스를 점유하지 못했어요", true); return }
-        conn = c
-        current = dev
-        engine.attach(Bot(c, m.epIn, m.epOut))
-    }
-
-    private fun detach() {
-        val had = current != null
-        engine.detach()
-        conn?.close()
-        conn = null
-        current = null
-        if (had) report("ODD 연결이 끊어졌어요. 다시 연결해 주세요.")
     }
 }
 
@@ -189,7 +130,7 @@ internal fun human(n: Long): String {
 @Composable
 fun OddApp(
     engine: OddEngine, image: ImageEngine, cfg: Settings, status: String, outTree: String, nav: UiNav,
-    onPickFolder: () -> Unit, onRescan: () -> Unit, onOpenIso: () -> Unit,
+    onPickFolder: () -> Unit, onRescan: () -> Unit, onOpenIso: () -> Unit, onSettingsReset: () -> Unit,
 ) {
     val s by engine.ui.collectAsState()
     val img by image.ui.collectAsState()
@@ -251,8 +192,9 @@ fun OddApp(
                 }
             }
         }
-        if (nav.showSettings) SettingsDialog(cfg, outTree, onPickFolder, onShowLog = { nav.showLog = true }) { nav.showSettings = false }
+        if (nav.showSettings) SettingsDialog(cfg, outTree, onPickFolder, onShowLog = { nav.showLog = true }, onShowReset = { nav.showReset = true }) { nav.showSettings = false }
         if (nav.showLog) LogDialog { nav.showLog = false }
+        if (nav.showReset) ResetDialog(cfg, onSettingsReset = { nav.showSettings = false; onSettingsReset() }) { nav.showReset = false }
         if (nav.showInfo) InfoDialog(if (img.state.isNotEmpty()) img else s) { nav.showInfo = false }
         if (nav.showMeta && s.kind == "audio") MetaEditDialog(s, engine) { nav.showMeta = false }
         if (nav.jump != null) JumpDialog(s, nav, engine)
@@ -301,13 +243,17 @@ private fun AudioPane(s: UiState, engine: OddEngine, nav: UiNav) {
                 Text("${mmss(s.posSec)} / ${mmss(len)}", style = MaterialTheme.typography.bodySmall)
             }
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceEvenly, Alignment.CenterVertically) {
-                OutlinedButton({ engine.prev() }, enabled = !busy) { Text("이전") }
-                OutlinedButton({ engine.seekBy(-10) }, enabled = !busy) { Text("-10") }
-                Button({
+                val isPlaying = !(s.cur == null || s.paused)
+                IconButton({ engine.prev() }, enabled = !busy) { Icon(painterResource(R.drawable.ic_skip_prev), "이전") }
+                IconButton({ engine.seekBy(-10) }, enabled = !busy) { Icon(painterResource(R.drawable.ic_replay10), "10초 뒤로") }
+                FilledIconButton({
                     if (s.cur == null) s.tracks.firstOrNull()?.let { engine.play(it.no) } else engine.pause()
-                }, enabled = !busy) { Text(if (s.cur == null || s.paused) "재생" else "일시정지") }
-                OutlinedButton({ engine.seekBy(10) }, enabled = !busy) { Text("+10") }
-                OutlinedButton({ engine.next() }, enabled = !busy) { Text("다음") }
+                }, Modifier.size(56.dp), enabled = !busy) {
+                    Icon(painterResource(if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play),
+                        if (isPlaying) "일시정지" else "재생", Modifier.size(32.dp))
+                }
+                IconButton({ engine.seekBy(10) }, enabled = !busy) { Icon(painterResource(R.drawable.ic_forward10), "10초 앞으로") }
+                IconButton({ engine.next() }, enabled = !busy) { Icon(painterResource(R.drawable.ic_skip_next), "다음") }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("볼륨", Modifier.padding(end = 8.dp))
@@ -330,7 +276,7 @@ private fun AudioPane(s: UiState, engine: OddEngine, nav: UiNav) {
 }
 
 @Composable
-private fun SettingsDialog(cfg: Settings, outTree: String, onPickFolder: () -> Unit, onShowLog: () -> Unit, onClose: () -> Unit) {
+private fun SettingsDialog(cfg: Settings, outTree: String, onPickFolder: () -> Unit, onShowLog: () -> Unit, onShowReset: () -> Unit, onClose: () -> Unit) {
     var autoplay by remember { mutableStateOf(cfg.autoplay) }
     var autoResume by remember { mutableStateOf(cfg.autoResume) }
     var lookup by remember { mutableStateOf(cfg.lookup) }
@@ -342,13 +288,15 @@ private fun SettingsDialog(cfg: Settings, outTree: String, onPickFolder: () -> U
         confirmButton = { TextButton(onClose) { Text("닫기") } },
         title = { Text("설정") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("저장 위치", style = MaterialTheme.typography.labelMedium)
                 TextButton(onPickFolder) {
                     Text(if (outTree.isBlank()) "앱 전용 폴더 (변경하려면 탭)" else Uri.parse(outTree).lastPathSegment ?: outTree)
                 }
                 Text("로그", style = MaterialTheme.typography.labelMedium)
                 TextButton(onShowLog) { Text("로그 보기") }
+                Text("데이터", style = MaterialTheme.typography.labelMedium)
+                TextButton(onShowReset) { Text("데이터 초기화…") }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("오디오 CD 자동 재생", Modifier.weight(1f))
                     Switch(autoplay, { autoplay = it; cfg.autoplay = it })
@@ -363,7 +311,7 @@ private fun SettingsDialog(cfg: Settings, outTree: String, onPickFolder: () -> U
                 }
                 Text("재생 속도 ${ps}배 (다음 디스크부터 적용)", style = MaterialTheme.typography.labelMedium)
                 Slider(ps.toFloat(), { ps = it.toInt(); cfg.playSpeed = ps }, valueRange = 1f..24f)
-                Text("리핑 속도 ${rs}배", style = MaterialTheme.typography.labelMedium)
+                Text("읽기 속도 ${rs}배 (리핑·ISO 저장·복사)", style = MaterialTheme.typography.labelMedium)
                 Slider(rs.toFloat(), { rs = it.toInt(); cfg.ripSpeed = rs }, valueRange = 1f..52f)
                 Text("읽기 단위 ${ch}섹터 (소리가 끊기면 낮추세요)", style = MaterialTheme.typography.labelMedium)
                 Slider(ch.toFloat(), { ch = it.toInt(); cfg.chunk = ch }, valueRange = 4f..32f, steps = 6)

@@ -39,6 +39,12 @@ object CustomMeta {
         if (all.has(id)) { all.remove(id); file(ctx).writeText(all.toString(1)) }
     }
 
+    @Synchronized
+    fun count(ctx: Context): Int = readAll(ctx).length()
+
+    @Synchronized
+    fun clearAll(ctx: Context) { file(ctx).delete() }
+
     /** 직접 입력한 값이 있으면 우선, 비어 있으면 자동 정보 */
     fun merge(custom: CdInfo?, auto: CdInfo?, n: Int): CdInfo = CdInfo(
         custom?.album?.takeIf { it.isNotBlank() } ?: auto?.album ?: "",

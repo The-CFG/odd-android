@@ -152,7 +152,7 @@ class OddEngine(private val ctx: Context, private val cfg: Settings) : DataActio
         private var playing = false
         private var stype = 0x04
         private var pending: Cmd? = null
-        private var charset: Charset = Charsets.ISO_8859_1
+        private var dfs: DiscFs = IsoDirFs(Charsets.ISO_8859_1)
         private val stack = ArrayList<IsoEntry>()
         private var track: AudioTrack? = null
         private var w = 0L                       // AudioTrack 에 써 넣은 총 프레임
@@ -163,6 +163,7 @@ class OddEngine(private val ctx: Context, private val cfg: Settings) : DataActio
         private var lastProg = 0L
         private var lastState = ""
         private var discId = ""
+        private var cdText: CdInfo? = null     // 디스크에 기록된 CD-TEXT (없으면 null)
         private var lastSave = 0L
         private var lastSaved = ""
 
@@ -271,11 +272,11 @@ class OddEngine(private val ctx: Context, private val cfg: Settings) : DataActio
                     }
                 }
                 Cmd.Republish -> if (mode == "data") {
-                    stack.firstOrNull()?.let { OddHub.publish(ctx, bot, it, charset, _ui.value.label) }
+                    stack.firstOrNull()?.let { OddHub.publish(ctx, bot, it, dfs, _ui.value.label) }
                 }
                 is Cmd.SaveMeta -> if (mode == "audio" && discId.isNotEmpty()) {
                     val n = aud.size
-                    val auto = MusicBrainz.get(ctx, discId, n, false)
+                    val auto = autoInfo(discId, n)
                     // 자동 정보와 같은 칸은 '직접 입력 안 함'(빈 칸)으로 저장 → 나중에 자동 정보가 좋아지면 그대로 반영
                     fun diff(typed: String, a: String?) = typed.trim().let { if (it == (a ?: "")) "" else it }
                     val custom = CdInfo(
@@ -290,7 +291,7 @@ class OddEngine(private val ctx: Context, private val cfg: Settings) : DataActio
                 }
                 Cmd.ResetMeta -> if (mode == "audio" && discId.isNotEmpty()) {
                     CustomMeta.clear(ctx, discId)
-                    val m = CustomMeta.merge(null, MusicBrainz.get(ctx, discId, aud.size, false), aud.size)
+                    val m = CustomMeta.merge(null, autoInfo(discId, aud.size), aud.size)
                     AppLog.i("직접 입력한 정보를 초기화함")
                     post { it.copy(album = m.album, artist = m.artist, titles = m.titles, customized = false) }
                 }
@@ -325,7 +326,7 @@ class OddEngine(private val ctx: Context, private val cfg: Settings) : DataActio
 
         private fun showDir() {
             val e = stack.last()
-            val list = try { Iso.list(bot, e.extent, e.size, charset) } catch (ex: FatalException) { emptyList() }
+            val list = try { Iso.list(bot, e.extent, e.size, dfs) } catch (ex: FatalException) { emptyList() }
             post { it.copy(entries = list, path = stack.drop(1).map { s -> s.name }) }
         }
 
@@ -363,11 +364,17 @@ class OddEngine(private val ctx: Context, private val cfg: Settings) : DataActio
                 AppLog.i("오디오 CD 인식: ${tracks.size}트랙" + if (media.isNotBlank()) " · $media" else "")
                 val id = MusicBrainz.discId(toc, leadout)
                 discId = id
+                val ct = readCdText(tracks.size)
+                cdText = ct
                 CustomMeta.get(ctx, id)?.let { c ->   // 직접 입력한 정보가 있으면 먼저 적용
-                    val m = CustomMeta.merge(c, null, tracks.size)
+                    val m = CustomMeta.merge(c, ct, tracks.size)
                     post { it.copy(album = m.album, artist = m.artist, titles = m.titles, customized = true) }
                 }
-                net.execute {
+                if (ct != null) {                     // 디스크 자체 정보가 있으면 온라인 조회는 건너뜀
+                    AppLog.i("앨범 정보(CD-TEXT): ${ct.album.ifBlank { "(제목 없음)" }}")
+                    val m = CustomMeta.merge(CustomMeta.get(ctx, id), ct, tracks.size)
+                    post { if (it.tracks == tracks) it.copy(album = m.album, artist = m.artist, titles = m.titles) else it }
+                } else net.execute {
                     val r = MusicBrainz.get(ctx, id, tracks.size, cfg.lookup)
                     if (r != null) {
                         AppLog.i("앨범 정보: ${r.album.ifBlank { "(제목 없음)" }}")
@@ -395,10 +402,10 @@ class OddEngine(private val ctx: Context, private val cfg: Settings) : DataActio
                 }
             } else {
                 val info = Iso.open(bot, toc[0].lba.toLong())
-                charset = info.charset
+                dfs = info.dfs
                 stack.clear(); info.root?.let { stack.add(it) }
                 mode = "data"
-                info.root?.let { OddHub.publish(ctx, bot, it, info.charset, info.label) }
+                info.root?.let { OddHub.publish(ctx, bot, it, info.dfs, info.label) }
                 lastState = "ready"
                 AppLog.i("데이터 디스크 인식: ${info.label.ifBlank { "(이름 없음)" }} · ${info.fs}" + if (media.isNotBlank()) " · $media" else "")
                 post {
@@ -590,10 +597,25 @@ class OddEngine(private val ctx: Context, private val cfg: Settings) : DataActio
             return "리핑 완료 ${todo.size}트랙 (오류 구간 ${errors}개)"
         }
 
+        /** 자동으로 얻은 앨범 정보: 디스크의 CD-TEXT 가 우선, 없으면 저장된 온라인 조회 결과 */
+        private fun autoInfo(id: String, n: Int): CdInfo? = cdText ?: MusicBrainz.get(ctx, id, n, false)
+
+        private fun readCdText(n: Int): CdInfo? = try {
+            bot.readCdTextRaw()?.let { CdText.parse(it, n) }
+        } catch (e: FatalException) {
+            AppLog.w("CD-TEXT 읽기 실패: ${e.message}"); null
+        } catch (e: Exception) { null }
+
+        /** ISO 덤프·파일 복사 속도. 최대 속도(0xFFFF)로 올리면 버스 전원 드라이브가 끊기는 경우가 있어 설정한 읽기 속도를 따른다 */
+        private fun dataSpeed(): Int {
+            val dvdLike = _ui.value.media.let { it.contains("DVD") || it.contains("BD") }
+            return (cfg.ripSpeed * (if (dvdLike) 1385 else 176)).coerceAtMost(0xFFFF)
+        }
+
         private fun jobDump(): String {
             val (last, block) = bot.capacity() ?: return "용량 읽기 실패"
             val total = last + 1
-            runCatching { bot.setSpeed(0xFFFF) }
+            runCatching { bot.setSpeed(dataSpeed()) }
             val f = newFile(outRoot(), safeName(_ui.value.label.ifBlank { "disc" }) + ".iso", "application/octet-stream")
             var pos = 0L
             var errors = 0
@@ -617,18 +639,18 @@ class OddEngine(private val ctx: Context, private val cfg: Settings) : DataActio
             val base = listOf(safeName(e.name))
             val nodes = ArrayList<IsoNode>()
             nodes += IsoNode(base, e.extent, e.size, e.isDir)
-            if (e.isDir) nodes += Iso.walk(bot, e.extent, e.size, charset, base)
+            if (e.isDir) nodes += Iso.walk(bot, e.extent, e.size, dfs, base)
             return copyNodes(nodes)
         }
 
         private fun jobCopyAll(): String {
             val r = stack.firstOrNull() ?: return "복사할 파일이 없어요"
-            return copyNodes(Iso.walk(bot, r.extent, r.size, charset, emptyList()))
+            return copyNodes(Iso.walk(bot, r.extent, r.size, dfs, emptyList()))
         }
 
         private fun copyNodes(nodes: List<IsoNode>): String {
             val total = nodes.filter { !it.isDir }.sumOf { it.size }.coerceAtLeast(1)
-            runCatching { bot.setSpeed(0xFFFF) }
+            runCatching { bot.setSpeed(dataSpeed()) }
             val root = child(outRoot(), safeName(_ui.value.label.ifBlank { "disc" }))
             var done = 0L
             var count = 0

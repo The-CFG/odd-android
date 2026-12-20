@@ -139,6 +139,18 @@ class Bot(private val conn: UsbDeviceConnection, private val epIn: UsbEndpoint, 
         return tracks to leadout
     }
 
+    /** READ TOC format 5 (CD-TEXT) 원본 응답. 없거나 드라이브가 지원하지 않으면 null */
+    fun readCdTextRaw(): ByteArray? {
+        val head = cmd(intArrayOf(0x43, 0, 5, 0, 0, 0, 0, 0, 4, 0), 4)
+        if (head.status != 0 || head.data.size < 4) { sense(); return null }
+        val total = be16(head.data, 0) + 2
+        if (total <= 4) return null
+        val len = minOf(total, 32768)
+        val r = cmd(intArrayOf(0x43, 0, 5, 0, 0, 0, 0, (len shr 8) and 255, len and 255, 0), len)
+        if (r.status != 0 || r.data.size < 4) { sense(); return null }
+        return r.data
+    }
+
     fun readCdAudio(lba: Int, n: Int, stype: Int): BotResult {
         val cdb = intArrayOf(0xBE, stype) + u32(lba.toLong()) +
             intArrayOf((n shr 16) and 255, (n shr 8) and 255, n and 255, 0x10, 0, 0)

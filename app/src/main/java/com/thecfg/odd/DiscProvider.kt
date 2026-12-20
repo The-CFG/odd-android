@@ -85,7 +85,7 @@ class DiscProvider : DocumentsProvider() {
         if (!p.dir) throw FileNotFoundException("폴더가 아니에요")
         val b = OddHub.src ?: throw FileNotFoundException("연결 없음")
         val list = try {
-            Iso.list(b, p.extent, p.size, OddHub.charset, 5000)
+            Iso.list(b, p.extent, p.size, OddHub.dfs, 5000)
         } catch (e: Exception) {
             throw FileNotFoundException(e.message)
         }
